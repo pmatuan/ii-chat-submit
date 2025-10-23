@@ -1,0 +1,11 @@
+# II-Chat
+
+## 1. Run instructions
+- Copy `app/be/.env.example` to `app/be/.env` and adjust secrets for the backend services.
+- Copy `app/infra/.env.example` to `app/infra/.env` and set credentials for MinIO.
+- After both environment files are configured, run `docker compose build` followed by `docker compose up -d` from `app/infra`.
+- Verify the services are healthy via the container logs before accessing the application endpoints.
+
+## 2. Demo video
+
+<video src="./demo.mp4" controls title="II-Chat demo"></video>
