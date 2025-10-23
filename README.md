@@ -8,4 +8,4 @@
 
 ## 2. Demo video
 
-<video src="./demo.mp4" controls title="II-Chat demo"></video>
+- Refer to `demo.mp4` in the project root for a walkthrough of the platform capabilities.
