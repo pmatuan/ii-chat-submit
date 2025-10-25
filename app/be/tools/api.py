@@ -12,7 +12,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from io import BytesIO
 from functools import partial
-from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, AsyncGenerator, Dict, List, Literal, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -25,9 +27,11 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+import httpx
 from loguru import logger
 from litellm import completion
 from PIL import Image
+import pandas as pd
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -36,6 +40,7 @@ from . import bootstrap  # Ensures src/ is on sys.path.
 load_dotenv()
 
 from online.application.agents import get_agent
+from online.application.agents.csv_agent import generate_csv_response
 from online.application.auth import (
     auth_router,
     get_current_user,
@@ -52,6 +57,7 @@ from online.application.chat import (
 )
 from online.application.storage import (
     ensure_bucket_exists,
+    download_object_bytes,
     get_object_stream,
     upload_bytes,
 )
@@ -66,6 +72,8 @@ class TaskRequest(BaseModel):
     attachment_base64: Optional[str] = None
     attachment_filename: Optional[str] = None
     attachment_content_type: Optional[str] = None
+    attachment_kind: Optional[str] = None
+    csv_url: Optional[str] = None
 
 
 class ExecutionStep(BaseModel):
@@ -93,13 +101,21 @@ class TaskResponse(BaseModel):
 
 ALLOWED_IMAGE_CONTENT_TYPES = {"image/png", "image/jpeg", "image/jpg"}
 MAX_IMAGE_SIZE_BYTES = 8 * 1024 * 1024  # 8 MB limit
-
+ALLOWED_CSV_CONTENT_TYPES = {
+    "text/csv",
+    "application/csv",
+    "application/vnd.ms-excel",
+    "text/plain",
+}
+MAX_CSV_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB limit
 
 @dataclass
 class IncomingAttachment:
+    attachment_type: Literal["image", "csv"]
     filename: str
     content_type: Optional[str]
     data: bytes
+    source_url: Optional[str] = None
 
     @property
     def size(self) -> int:
@@ -140,9 +156,16 @@ def build_conversation_transcript(messages: Sequence[Dict[str, Any]]) -> str:
             for attachment in attachments:
                 if isinstance(attachment, dict):
                     attachment_name = attachment.get("file_name") or attachment.get("object_key")
+                    attachment_type = str(attachment.get("type") or "").lower()
                 else:
                     attachment_name = str(attachment)
-                lines.append(f"{role_label} attached image: {attachment_name}")
+                    attachment_type = ""
+                attachment_type_label = "image"
+                if attachment_type == "csv":
+                    attachment_type_label = "CSV file"
+                elif attachment_type and attachment_type != "image":
+                    attachment_type_label = f"{attachment_type} attachment"
+                lines.append(f"{role_label} attached {attachment_type_label}: {attachment_name}")
 
     return "\n".join(lines)
 
@@ -191,9 +214,17 @@ def _call_model_with_images(
         model=settings.OPENROUTER_MODEL_ID,
         messages=[
             {
+                "role": "system",
+                "content": (
+                    "You are a helpful assistant. "
+                    "Respond using Markdown so the UI can render headings, tables, lists, code blocks, and images. "
+                    "When referring to an image, describe it clearly."
+                ),
+            },
+            {
                 "role": "user",
                 "content": user_content,
-            }
+            },
         ],
         api_key=settings.OPENROUTER_API_KEY,
         base_url=settings.OPENROUTER_API_BASE,
@@ -231,6 +262,20 @@ def _ensure_allowed_image_type(content_type: str) -> str:
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Unsupported image format. Use PNG or JPEG.",
         )
+    return normalized
+
+
+def _ensure_allowed_csv_type(content_type: Optional[str]) -> str:
+    normalized = _normalize_content_type(content_type)
+    if normalized is None:
+        return "text/csv"
+    if normalized not in ALLOWED_CSV_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported CSV format. Upload a valid CSV file.",
+        )
+    if normalized == "text/plain":
+        return "text/csv"
     return normalized
 
 
@@ -302,9 +347,134 @@ def _build_attachment_from_base64_string(
     safe_filename = (filename or "uploaded-image").strip() or "uploaded-image"
 
     return IncomingAttachment(
+        attachment_type="image",
         filename=safe_filename,
         content_type=allowed_content_type,
         data=decoded_bytes,
+    )
+
+
+async def _build_attachment_from_upload(
+    upload_candidate: UploadFile | StarletteUploadFile,
+    *,
+    attachment_type: Literal["image", "csv"],
+) -> IncomingAttachment:
+    file_bytes = await upload_candidate.read()
+    await upload_candidate.close()
+
+    if not file_bytes:
+        logger.warning(
+            "Uploaded %s %s was empty",
+            attachment_type,
+            getattr(upload_candidate, "filename", None),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Uploaded {attachment_type} is empty.",
+        )
+
+    filename = (upload_candidate.filename or f"uploaded-{attachment_type}").strip() or f"uploaded-{attachment_type}"
+    guessed_type = _normalize_content_type(upload_candidate.content_type) or _normalize_content_type(
+        mimetypes.guess_type(filename)[0]
+    )
+
+    if attachment_type == "image":
+        allowed_content_type = _ensure_allowed_image_type(guessed_type or "image/png")
+        max_size = MAX_IMAGE_SIZE_BYTES
+        size_error = "Image exceeds the maximum allowed size of 8 MB."
+    else:
+        allowed_content_type = _ensure_allowed_csv_type(guessed_type)
+        max_size = MAX_CSV_SIZE_BYTES
+        size_error = "CSV exceeds the maximum allowed size of 5 MB."
+
+    if len(file_bytes) > max_size:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=size_error,
+        )
+
+    logger.info(
+        "Received multipart %s upload filename=%s content_type=%s size=%s bytes",
+        attachment_type,
+        filename,
+        allowed_content_type,
+        len(file_bytes),
+    )
+
+    return IncomingAttachment(
+        attachment_type=attachment_type,
+        filename=filename,
+        content_type=allowed_content_type,
+        data=file_bytes,
+    )
+
+
+async def _fetch_csv_from_url(url: str) -> IncomingAttachment:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Only HTTP(S) URLs are supported for CSV import.",
+        )
+
+    sanitize_url = url.strip()
+    if not sanitize_url:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="CSV URL cannot be empty.",
+        )
+
+    timeout = httpx.Timeout(15.0, connect=5.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        try:
+            response = await client.get(sanitize_url)
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Failed to fetch CSV from the provided URL.",
+            ) from exc
+
+    if response.status_code >= 400:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Remote server returned status {response.status_code} when fetching CSV.",
+        )
+
+    content = response.content
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Fetched CSV file is empty.",
+        )
+
+    if len(content) > MAX_CSV_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="CSV exceeds the maximum allowed size of 5 MB.",
+        )
+
+    header_content_type = response.headers.get("Content-Type")
+    filename = Path(parsed.path).name or "dataset.csv"
+    guessed_type = _normalize_content_type(header_content_type.split(";")[0]) if header_content_type else None
+    if guessed_type is None:
+        guessed_type = _normalize_content_type(mimetypes.guess_type(filename)[0])
+
+    allowed_content_type = _ensure_allowed_csv_type(guessed_type)
+
+    logger.info(
+        "Fetched CSV from URL filename=%s content_type=%s size=%s bytes url=%s",
+        filename,
+        allowed_content_type,
+        len(content),
+        sanitize_url,
+    )
+
+    return IncomingAttachment(
+        attachment_type="csv",
+        filename=filename,
+        content_type=allowed_content_type,
+        data=content,
+        source_url=sanitize_url,
     )
 
 
@@ -331,91 +501,95 @@ async def parse_chat_request(request: Request) -> ParsedChatRequest:
         session_id = str(raw_session).strip() if raw_session else None
         session_id = session_id or None
 
-        attachment: Optional[IncomingAttachment] = None
-        upload_candidate = form.get("image") or form.get("file")
-        if isinstance(upload_candidate, (UploadFile, StarletteUploadFile)):
-            file_bytes = await upload_candidate.read()
-            await upload_candidate.close()
+        attachment_kind_raw = form.get("attachment_kind")
+        attachment_kind = (
+            str(attachment_kind_raw).strip().lower()
+            if isinstance(attachment_kind_raw, str)
+            else None
+        )
 
-            if not file_bytes:
-                logger.warning(
-                    "Uploaded image %s was empty", upload_candidate.filename
-                )
+        def detect_attachment_kind() -> str:
+            if attachment_kind:
+                return attachment_kind
+            csv_upload_candidate = form.get("csv_file")
+            csv_url_candidate = form.get("csv_url")
+            if isinstance(csv_upload_candidate, (UploadFile, StarletteUploadFile)):
+                return "csv_file"
+            if isinstance(csv_url_candidate, str) and csv_url_candidate.strip():
+                return "csv_url"
+            return "image"
+
+        effective_kind = detect_attachment_kind()
+        if effective_kind == "csv":
+            effective_kind = "csv_file"
+
+        attachment: Optional[IncomingAttachment] = None
+
+        if effective_kind == "csv_url":
+            csv_url_raw = form.get("csv_url")
+            if not isinstance(csv_url_raw, str) or not csv_url_raw.strip():
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Uploaded image is empty.",
+                    detail="CSV URL is required when attaching a dataset by link.",
                 )
-
-            filename = upload_candidate.filename or "uploaded-image"
-            raw_content_type = (
-                _normalize_content_type(upload_candidate.content_type)
-                or _normalize_content_type(mimetypes.guess_type(filename)[0])
-            )
-            if raw_content_type is None:
-                raw_content_type = "image/png"
-
-            allowed_content_type = _ensure_allowed_image_type(raw_content_type)
-
-            if len(file_bytes) > MAX_IMAGE_SIZE_BYTES:
+            attachment = await _fetch_csv_from_url(csv_url_raw.strip())
+        elif effective_kind == "csv_file":
+            csv_upload = form.get("csv_file")
+            if not isinstance(csv_upload, (UploadFile, StarletteUploadFile)):
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="Image exceeds the maximum allowed size of 8 MB.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="CSV file is required when attaching a dataset.",
                 )
-
-            logger.info(
-                "Received multipart image upload filename=%s content_type=%s size=%s bytes",
-                filename,
-                allowed_content_type,
-                len(file_bytes),
+            attachment = await _build_attachment_from_upload(
+                csv_upload, attachment_type="csv"
             )
-
-            attachment = IncomingAttachment(
-                filename=filename,
-                content_type=allowed_content_type,
-                data=file_bytes,
-            )
-
-        if attachment is None:
-            base64_candidate: Optional[str] = None
-            if isinstance(upload_candidate, str):
-                base64_candidate = upload_candidate
+        else:
+            upload_candidate = form.get("image") or form.get("file")
+            if isinstance(upload_candidate, (UploadFile, StarletteUploadFile)):
+                attachment = await _build_attachment_from_upload(
+                    upload_candidate, attachment_type="image"
+                )
             else:
-                raw_base64 = form.get("image_base64") or form.get("file_base64")
-                if isinstance(raw_base64, str):
-                    base64_candidate = raw_base64
+                base64_candidate: Optional[str] = None
+                if isinstance(upload_candidate, str):
+                    base64_candidate = upload_candidate
+                else:
+                    raw_base64 = form.get("image_base64") or form.get("file_base64")
+                    if isinstance(raw_base64, str):
+                        base64_candidate = raw_base64
 
-            if isinstance(base64_candidate, str):
-                filename_hint_raw = (
-                    form.get("image_filename")
-                    or form.get("file_filename")
-                    or form.get("file_name")
-                )
-                content_type_hint_raw = (
-                    form.get("image_content_type") or form.get("file_content_type")
-                )
-                filename_hint = (
-                    str(filename_hint_raw).strip()
-                    if isinstance(filename_hint_raw, str)
-                    else None
-                )
-                content_type_hint = (
-                    str(content_type_hint_raw).strip()
-                    if isinstance(content_type_hint_raw, str)
-                    else None
-                )
-
-                attachment = _build_attachment_from_base64_string(
-                    base64_candidate,
-                    filename=filename_hint,
-                    content_type_hint=content_type_hint,
-                )
-                if attachment is not None:
-                    logger.info(
-                        "Received base64 image upload filename=%s content_type=%s size=%s bytes",
-                        attachment.filename,
-                        attachment.content_type,
-                        attachment.size,
+                if isinstance(base64_candidate, str):
+                    filename_hint_raw = (
+                        form.get("image_filename")
+                        or form.get("file_filename")
+                        or form.get("file_name")
                     )
+                    content_type_hint_raw = (
+                        form.get("image_content_type") or form.get("file_content_type")
+                    )
+                    filename_hint = (
+                        str(filename_hint_raw).strip()
+                        if isinstance(filename_hint_raw, str)
+                        else None
+                    )
+                    content_type_hint = (
+                        str(content_type_hint_raw).strip()
+                        if isinstance(content_type_hint_raw, str)
+                        else None
+                    )
+
+                    attachment = _build_attachment_from_base64_string(
+                        base64_candidate,
+                        filename=filename_hint,
+                        content_type_hint=content_type_hint,
+                    )
+                    if attachment is not None:
+                        logger.info(
+                            "Received base64 image upload filename=%s content_type=%s size=%s bytes",
+                            attachment.filename,
+                            attachment.content_type,
+                            attachment.size,
+                        )
 
         return ParsedChatRequest(task=task, session_id=session_id, attachment=attachment)
 
@@ -430,7 +604,22 @@ async def parse_chat_request(request: Request) -> ParsedChatRequest:
     task_request = TaskRequest.model_validate(payload)
 
     attachment: Optional[IncomingAttachment] = None
-    if task_request.attachment_base64:
+    requested_kind = (
+        task_request.attachment_kind.strip().lower()
+        if isinstance(task_request.attachment_kind, str)
+        else None
+    )
+
+    if requested_kind in {"csv_url", "csv"} or (
+        not requested_kind and task_request.csv_url
+    ):
+        if not task_request.csv_url:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="CSV URL is required when attachment_kind is csv_url.",
+            )
+        attachment = await _fetch_csv_from_url(task_request.csv_url)
+    elif task_request.attachment_base64:
         attachment = _build_attachment_from_base64_string(
             task_request.attachment_base64,
             filename=task_request.attachment_filename,
@@ -459,9 +648,11 @@ def _guess_mime_type(filename: str | None, fallback: str = "image/png") -> str:
     return fallback
 
 
-def prepare_attachment_for_processing(
+def prepare_image_attachment(
     attachment: IncomingAttachment,
 ) -> Tuple[Dict[str, Any], Image.Image, str]:
+    if attachment.attachment_type != "image":
+        raise ValueError("prepare_image_attachment expects an image attachment.")
     try:
         object_key = upload_bytes(
             attachment.data,
@@ -496,6 +687,79 @@ def prepare_attachment_for_processing(
     }
 
     return attachment_record, image, data_url
+
+
+def prepare_csv_attachment(
+    attachment: IncomingAttachment,
+) -> Tuple[Dict[str, Any], bytes]:
+    if attachment.attachment_type != "csv":
+        raise ValueError("prepare_csv_attachment expects a CSV attachment.")
+
+    metadata = {"filename": attachment.filename}
+    if attachment.source_url:
+        metadata["source_url"] = attachment.source_url
+
+    try:
+        object_key = upload_bytes(
+            attachment.data,
+            attachment.content_type or "text/csv",
+            metadata=metadata,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to store uploaded CSV.",
+        ) from exc
+
+    attachment_record = {
+        "type": "csv",
+        "object_key": object_key,
+        "file_name": attachment.filename,
+        "content_type": attachment.content_type or "text/csv",
+        "size": attachment.size,
+    }
+    if attachment.source_url:
+        attachment_record["source_url"] = attachment.source_url
+
+    return attachment_record, attachment.data
+
+
+def _find_latest_csv_attachment(
+    messages: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    for message in reversed(list(messages)):
+        if not isinstance(message, dict):
+            continue
+        attachments = message.get("attachments") or []
+        if not isinstance(attachments, Sequence):
+            continue
+        for attachment in reversed(list(attachments)):
+            if not isinstance(attachment, dict):
+                continue
+            attachment_type = str(attachment.get("type") or "").lower()
+            if attachment_type == "csv":
+                return attachment
+    return None
+
+
+def _read_csv_dataframe(csv_bytes: bytes) -> pd.DataFrame:
+    try:
+        df = pd.read_csv(BytesIO(csv_bytes), skipinitialspace=True)
+    except UnicodeDecodeError:
+        df = pd.read_csv(
+            BytesIO(csv_bytes),
+            encoding="latin1",
+            skipinitialspace=True,
+        )
+
+    cleaned_columns = []
+    for column in df.columns:
+        if isinstance(column, str):
+            cleaned_columns.append(column.strip().strip('"').strip("'"))
+        else:
+            cleaned_columns.append(column)
+    df.columns = cleaned_columns
+    return df
 
 
 @asynccontextmanager
@@ -700,6 +964,11 @@ async def stream_agent_execution_simple(
             "Use the final_answer tool for your reply."
         )
 
+    agent_input = (
+        f"{agent_input}\n\n"
+        "Format the final answer in Markdown so the UI can render tables, lists, and code blocks when helpful."
+    )
+
     try:
         # Initial step
         capture.add_step("Starting Agent", f"Processing query: {latest_user_message}")
@@ -806,6 +1075,92 @@ async def stream_agent_execution_simple(
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
 
+async def stream_csv_analysis(
+    latest_user_message: str,
+    session_id: Optional[str],
+    csv_attachment: Dict[str, Any],
+    csv_bytes: bytes,
+) -> AsyncGenerator[str, None]:
+    loop = asyncio.get_event_loop()
+    steps: List[Dict[str, Any]] = []
+
+    dataset_name = csv_attachment.get("file_name") or "CSV dataset"
+    load_step = ExecutionStep(
+        step_number=1,
+        title="Loading CSV dataset",
+        description=f"Parsing {dataset_name}",
+        timestamp=time.time(),
+    ).model_dump()
+    steps.append(load_step)
+    yield f"data: {json.dumps({'type': 'step', 'data': load_step})}\n\n"
+
+    try:
+        dataframe = await loop.run_in_executor(None, _read_csv_dataframe, csv_bytes)
+    except Exception as exc:
+        logger.exception("Failed to parse CSV attachment %s", csv_attachment.get("object_key"))
+        error_data = {
+            "result": "",
+            "success": False,
+            "error": f"Failed to parse the CSV file: {exc}",
+            "chat_session_id": session_id,
+            "execution_steps": steps,
+        }
+        yield f"data: {json.dumps({'type': 'error', 'data': error_data})}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        return
+
+    request_preview = latest_user_message.strip() or "dataset summary"
+    if len(request_preview) > 80:
+        request_preview = request_preview[:77] + "..."
+
+    analysis_step = ExecutionStep(
+        step_number=2,
+        title="Analyzing dataset request",
+        description=f"Processing: {request_preview}",
+        timestamp=time.time(),
+    ).model_dump()
+    steps.append(analysis_step)
+    yield f"data: {json.dumps({'type': 'step', 'data': analysis_step})}\n\n"
+
+    try:
+        generator = partial(generate_csv_response, latest_user_message, dataframe, csv_attachment)
+        result_text = await loop.run_in_executor(None, generator)
+    except Exception as exc:
+        logger.exception("Failed to analyze CSV attachment %s", csv_attachment.get("object_key"))
+        error_data = {
+            "result": "",
+            "success": False,
+            "error": f"Failed to analyze the CSV file: {exc}",
+            "chat_session_id": session_id,
+            "execution_steps": steps,
+        }
+        yield f"data: {json.dumps({'type': 'error', 'data': error_data})}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+        return
+
+    if session_id is not None:
+        try:
+            append_message_to_session(
+                session_id=session_id,
+                sender=ChatMessageRole.ASSISTANT,
+                content=result_text,
+                timestamp=datetime.now(timezone.utc),
+            )
+        except Exception:
+            logger.opt(exception=True).warning(
+                "Failed to append assistant CSV message to chat session %s", session_id
+            )
+
+    response_data = {
+        "result": result_text,
+        "success": True,
+        "chat_session_id": session_id,
+        "execution_steps": steps,
+    }
+    yield f"data: {json.dumps({'type': 'result', 'data': response_data})}\n\n"
+    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+
 async def stream_image_completion(
     latest_user_message: str,
     session_id: Optional[str],
@@ -905,15 +1260,25 @@ async def stream_agent_task(
     attachment_records: List[Dict[str, Any]] = []
     image_inputs: List[Image.Image] = []
     image_data_urls: List[str] = []
+    csv_attachment_record: Optional[Dict[str, Any]] = None
+    csv_bytes: Optional[bytes] = None
 
     if parsed_request.attachment is not None:
-        attachment_record, pil_image, data_url = prepare_attachment_for_processing(
-            parsed_request.attachment
-        )
-        attachment_records.append(attachment_record)
-        image_inputs.append(pil_image)
-        image_data_urls.append(data_url)
-        conversation_messages[-1]["attachments"] = attachment_records
+        if parsed_request.attachment.attachment_type == "image":
+            attachment_record, pil_image, data_url = prepare_image_attachment(
+                parsed_request.attachment
+            )
+            attachment_records.append(attachment_record)
+            image_inputs.append(pil_image)
+            image_data_urls.append(data_url)
+        elif parsed_request.attachment.attachment_type == "csv":
+            attachment_record, csv_bytes = prepare_csv_attachment(
+                parsed_request.attachment
+            )
+            attachment_records.append(attachment_record)
+            csv_attachment_record = attachment_record
+        if attachment_records:
+            conversation_messages[-1]["attachments"] = attachment_records
 
     if parsed_request.session_id:
         try:
@@ -987,6 +1352,41 @@ async def stream_agent_task(
     history_transcript = ""
     if conversation_messages:
         history_transcript = build_conversation_transcript(conversation_messages[:-1])
+
+    csv_analysis_attachment = csv_attachment_record
+    csv_analysis_bytes = csv_bytes
+    if csv_analysis_attachment is None:
+        existing_csv = _find_latest_csv_attachment(conversation_messages[:-1])
+        if existing_csv is None and conversation_messages:
+            existing_csv = _find_latest_csv_attachment(conversation_messages)
+        if existing_csv is not None:
+            csv_analysis_attachment = existing_csv
+            object_key = existing_csv.get("object_key")
+            if object_key:
+                try:
+                    csv_analysis_bytes = download_object_bytes(object_key)
+                except RuntimeError:
+                    logger.warning(
+                        "Failed to download CSV attachment %s for analysis.",
+                        object_key,
+                    )
+                    csv_analysis_bytes = None
+
+    if csv_analysis_attachment is not None and csv_analysis_bytes:
+        return StreamingResponse(
+            stream_csv_analysis(
+                latest_user_message=latest_user_message,
+                session_id=session_id,
+                csv_attachment=csv_analysis_attachment,
+                csv_bytes=csv_analysis_bytes,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     if image_data_urls:
         return StreamingResponse(
@@ -1049,15 +1449,25 @@ async def run_agent_task(
     attachment_records: List[Dict[str, Any]] = []
     image_inputs: List[Image.Image] = []
     image_data_urls: List[str] = []
+    csv_attachment_record: Optional[Dict[str, Any]] = None
+    csv_bytes: Optional[bytes] = None
 
     if parsed_request.attachment is not None:
-        attachment_record, pil_image, data_url = prepare_attachment_for_processing(
-            parsed_request.attachment
-        )
-        attachment_records.append(attachment_record)
-        image_inputs.append(pil_image)
-        image_data_urls.append(data_url)
-        conversation_messages[-1]["attachments"] = attachment_records
+        if parsed_request.attachment.attachment_type == "image":
+            attachment_record, pil_image, data_url = prepare_image_attachment(
+                parsed_request.attachment
+            )
+            attachment_records.append(attachment_record)
+            image_inputs.append(pil_image)
+            image_data_urls.append(data_url)
+        elif parsed_request.attachment.attachment_type == "csv":
+            attachment_record, csv_bytes = prepare_csv_attachment(
+                parsed_request.attachment
+            )
+            attachment_records.append(attachment_record)
+            csv_attachment_record = attachment_record
+        if attachment_records:
+            conversation_messages[-1]["attachments"] = attachment_records
 
     if parsed_request.session_id:
         try:
@@ -1132,6 +1542,82 @@ async def run_agent_task(
     if conversation_messages:
         history_transcript = build_conversation_transcript(conversation_messages[:-1])
 
+    csv_analysis_attachment = csv_attachment_record
+    csv_analysis_bytes = csv_bytes
+    if csv_analysis_attachment is None:
+        existing_csv = _find_latest_csv_attachment(conversation_messages[:-1])
+        if existing_csv is None and conversation_messages:
+            existing_csv = _find_latest_csv_attachment(conversation_messages)
+        if existing_csv is not None:
+            csv_analysis_attachment = existing_csv
+            object_key = existing_csv.get("object_key")
+            if object_key:
+                try:
+                    csv_analysis_bytes = download_object_bytes(object_key)
+                except RuntimeError:
+                    logger.warning(
+                        "Failed to download CSV attachment %s for analysis.",
+                        object_key,
+                    )
+                    csv_analysis_bytes = None
+
+    if csv_analysis_attachment is not None and csv_analysis_bytes:
+        loop = asyncio.get_event_loop()
+        try:
+            dataframe = await loop.run_in_executor(
+                None, _read_csv_dataframe, csv_analysis_bytes
+            )
+            result_text = await loop.run_in_executor(
+                None,
+                partial(
+                    generate_csv_response,
+                    latest_user_message,
+                    dataframe,
+                    csv_analysis_attachment,
+                ),
+            )
+        except Exception as exc:
+            logger.exception("CSV analysis failed for session %s", session_id)
+            if session_id is not None:
+                try:
+                    append_message_to_session(
+                        session_id=session_id,
+                        sender=ChatMessageRole.ASSISTANT,
+                        content=f"[error] Failed to analyse CSV: {exc}",
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                except Exception:
+                    logger.opt(exception=True).warning(
+                        "Failed to append CSV error message to chat session %s", session_id
+                    )
+            return TaskResponse(
+                result="",
+                success=False,
+                error=f"Failed to analyse the CSV: {exc}",
+                chat_session_id=session_id,
+                execution_steps=[],
+            )
+
+        if session_id is not None:
+            try:
+                append_message_to_session(
+                    session_id=session_id,
+                    sender=ChatMessageRole.ASSISTANT,
+                    content=result_text,
+                    timestamp=datetime.now(timezone.utc),
+                )
+            except Exception:
+                logger.opt(exception=True).warning(
+                    "Failed to append assistant CSV message to chat session %s", session_id
+                )
+
+        return TaskResponse(
+            result=result_text,
+            success=True,
+            chat_session_id=session_id,
+            execution_steps=[],
+        )
+
     if image_data_urls:
         try:
             result_text = _call_model_with_images(
@@ -1185,8 +1671,7 @@ async def run_agent_task(
     try:
         agent = get_agent()
         loop = asyncio.get_event_loop()
-        run_callable = partial(
-            agent.run,
+        agent_prompt = (
             (
                 f"{latest_user_message}\n\n"
                 "Earlier conversation for context:\n"
@@ -1195,7 +1680,16 @@ async def run_agent_task(
                 "Use the final_answer tool for your reply."
             )
             if history_transcript
-            else latest_user_message,
+            else latest_user_message
+        )
+        agent_prompt = (
+            f"{agent_prompt}\n\n"
+            "Format the final answer in Markdown so the UI can render tables, lists, and code blocks when helpful."
+        )
+
+        run_callable = partial(
+            agent.run,
+            agent_prompt,
             images=image_inputs if image_inputs else None,
         )
         result = await loop.run_in_executor(None, run_callable)

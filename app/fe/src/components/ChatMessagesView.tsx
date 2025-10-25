@@ -2,18 +2,18 @@ import {
   ActivityTimeline,
   ProcessedEvent,
 } from "@/components/ActivityTimeline";
-import { Copy, Loader2 } from "lucide-react";
+import { Copy, Loader2, FileSpreadsheet, Link2 } from "lucide-react";
 import { ReactNode, useEffect, useState } from "react";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ExecutionStep } from "@/lib/api";
 import { InputForm } from "@/components/InputForm";
 import type React from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
-import type { Message, MessageAttachment } from "@/types/chat";
+import type { Message, MessageAttachment, ChatAttachmentDraft } from "@/types/chat";
 
 const AGENT_AVATAR_URL = "https://ii.inc/web/logo_400x400.jpg";
 const AGENT_DISPLAY_NAME = "II-Chat";
@@ -47,17 +47,18 @@ const mdComponents = {
     </p>
   ),
   a: ({ className, children, href, ...props }: MdComponentProps) => (
-    <Badge className="text-xs mx-0.5">
-      <a
-        className={cn("text-blue-400 hover:text-blue-300 text-xs", className)}
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        {...props}
-      >
-        {children}
-      </a>
-    </Badge>
+    <a
+      className={cn(
+        "text-blue-500 underline underline-offset-2 hover:text-blue-400",
+        className
+      )}
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      {...props}
+    >
+      {children}
+    </a>
   ),
   ul: ({ className, children, ...props }: MdComponentProps) => (
     <ul className={cn("list-disc pl-6 mb-3", className)} {...props}>
@@ -164,24 +165,84 @@ const MessageAttachments: React.FC<MessageAttachmentsProps> = ({ attachments, is
     >
       {attachments.map((attachment, index) => {
         const key = attachment.id ?? attachment.objectKey ?? `attachment-${index}`;
-        const src = attachment.localUrl ?? attachment.url;
-        if (!src) {
-          return null;
+
+        if (attachment.type === "image") {
+          const src = attachment.localUrl ?? attachment.url;
+          if (!src) {
+            return null;
+          }
+
+          return (
+            <div
+              key={key}
+              className="max-w-full overflow-hidden rounded-xl border border-border bg-muted/50"
+            >
+              <img
+                src={src}
+                alt={attachment.fileName ?? "Uploaded image"}
+                className="max-h-64 w-full object-contain bg-background"
+                loading="lazy"
+              />
+            </div>
+          );
         }
 
-        return (
-          <div
-            key={key}
-            className="max-w-full overflow-hidden rounded-xl border border-border bg-muted/50"
-          >
-            <img
-              src={src}
-              alt={attachment.fileName ?? "Uploaded image"}
-              className="max-h-64 w-full object-contain bg-background"
-              loading="lazy"
-            />
-          </div>
-        );
+        if (attachment.type === "csv") {
+          const displayName =
+            attachment.fileName ??
+            attachment.objectKey ??
+            attachment.sourceUrl ??
+            "CSV file";
+          const sizeLabel =
+            typeof attachment.size === "number"
+              ? `${(attachment.size / 1024).toFixed(1)} KB`
+              : undefined;
+
+          return (
+            <div
+              key={key}
+              className="flex w-full items-center gap-3 rounded-xl border border-border bg-muted/60 px-3 py-2"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-background">
+                <FileSpreadsheet className="h-4 w-4 text-blue-500" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium truncate">{displayName}</p>
+                {sizeLabel && (
+                  <p className="text-xs text-muted-foreground">{sizeLabel}</p>
+                )}
+                {attachment.sourceUrl && (
+                  <p className="text-xs text-muted-foreground truncate">
+                    Source:{" "}
+                    <a
+                      href={attachment.sourceUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline"
+                    >
+                      {attachment.sourceUrl}
+                    </a>
+                  </p>
+                )}
+              </div>
+              {attachment.url ? (
+                <Button asChild variant="ghost" size="sm">
+                  <a
+                    href={attachment.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-1 text-blue-500"
+                  >
+                    <Link2 className="h-3 w-3" />
+                    Open
+                  </a>
+                </Button>
+              ) : null}
+            </div>
+          );
+        }
+
+        return null;
       })}
     </div>
   );
@@ -200,7 +261,7 @@ const HumanMessageBubble: React.FC<HumanMessageBubbleProps> = ({
 }) => {
   return (
     <div className="w-full text-left text-accent-foreground rounded-3xl break-words min-h-7 bg-accent px-4 pt-3 pb-3 rounded-br-lg border border-border shadow-sm">
-      <ReactMarkdown components={mdComponents}>
+      <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
         {message.content}
       </ReactMarkdown>
       {message.attachments && message.attachments.length > 0 && (
@@ -283,9 +344,9 @@ const AiMessageBubble: React.FC<AiMessageBubbleProps> = ({
       )}
 
       <div className="prose prose-sm max-w-none text-foreground">
-        <ReactMarkdown components={mdComponents}>
-          {message.content}
-        </ReactMarkdown>
+      <ReactMarkdown components={mdComponents} remarkPlugins={[remarkGfm]}>
+        {message.content}
+      </ReactMarkdown>
       </div>
 
       {message.attachments && message.attachments.length > 0 && (
@@ -315,7 +376,10 @@ const AiMessageBubble: React.FC<AiMessageBubbleProps> = ({
 interface ChatMessagesViewProps {
   messages: Message[];
   isLoading: boolean;
-  onSubmit: (data: { inputValue: string; attachment?: File | null }) => void;
+  onSubmit: (data: {
+    inputValue: string;
+    attachment?: ChatAttachmentDraft | null;
+  }) => void;
   onCancel: () => void;
   liveActivityEvents?: ProcessedEvent[];
   liveExecutionSteps?: ExecutionStep[];

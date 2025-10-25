@@ -1,8 +1,12 @@
 import { InputForm } from "@/components/InputForm";
+import type { ChatAttachmentDraft } from "@/types/chat";
 import React from "react";
 
 interface WelcomeScreenProps {
-  handleSubmit: (params: { inputValue: string; attachment?: File | null }) => void;
+  handleSubmit: (params: {
+    inputValue: string;
+    attachment?: ChatAttachmentDraft | null;
+  }) => void;
   onCancel: () => void;
   isLoading: boolean;
 }

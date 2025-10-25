@@ -59,7 +59,8 @@ class AgentWrapper:
         instructions = (
             "Answer the user's request directly using your own knowledge and reasoning first. "
             "Only call the web_search tool when you genuinely need fresh information beyond your training data. "
-            "If you already know the answer, respond immediately via the final_answer tool without redundant tool calls."
+            "If you already know the answer, respond immediately via the final_answer tool without redundant tool calls. "
+            "Always format final answers in Markdown so tables, lists, and links render cleanly."
         )
 
         agent = ToolCallingAgent(

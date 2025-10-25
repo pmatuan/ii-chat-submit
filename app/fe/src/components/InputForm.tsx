@@ -1,12 +1,23 @@
-import { Image as ImageIcon, Send, StopCircle, X } from "lucide-react";
+import {
+  FileSpreadsheet,
+  Image as ImageIcon,
+  Link2,
+  Send,
+  StopCircle,
+  X,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useRef, useState } from "react";
+import type { ChatAttachmentDraft } from "@/types/chat";
 
-// Updated InputFormProps
 interface InputFormProps {
-  onSubmit: (params: { inputValue: string; attachment?: File | null }) => void;
+  onSubmit: (params: {
+    inputValue: string;
+    attachment?: ChatAttachmentDraft | null;
+  }) => void;
   onCancel: () => void;
   isLoading: boolean;
   hasHistory: boolean;
@@ -18,28 +29,48 @@ export const InputForm: React.FC<InputFormProps> = ({
   isLoading,
 }) => {
   const [internalInputValue, setInternalInputValue] = useState("");
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedAttachment, setSelectedAttachment] =
+    useState<ChatAttachmentDraft | null>(null);
+  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
+  const [isCsvUrlMode, setIsCsvUrlMode] = useState(false);
+  const [csvUrlInput, setCsvUrlInput] = useState("");
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const csvUrlInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     return () => {
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
+      if (imagePreviewUrl) {
+        URL.revokeObjectURL(imagePreviewUrl);
       }
     };
-  }, [previewUrl]);
+  }, [imagePreviewUrl]);
+
+  const resetAttachmentState = () => {
+    if (selectedAttachment?.kind === "image" && imagePreviewUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+    }
+    setSelectedAttachment(null);
+    setImagePreviewUrl(null);
+    if (imageInputRef.current) {
+      imageInputRef.current.value = "";
+    }
+    if (csvFileInputRef.current) {
+      csvFileInputRef.current.value = "";
+    }
+  };
 
   const handleInternalSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!internalInputValue.trim()) return;
-    onSubmit({ inputValue: internalInputValue, attachment: selectedFile });
+    onSubmit({
+      inputValue: internalInputValue,
+      attachment: selectedAttachment ?? undefined,
+    });
     setInternalInputValue("");
-    setSelectedFile(null);
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-      setPreviewUrl(null);
-    }
+    resetAttachmentState();
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
   };
 
   const handleInternalKeyDown = (
@@ -51,39 +82,82 @@ export const InputForm: React.FC<InputFormProps> = ({
     }
   };
 
-  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
+    if (!file) return;
 
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-    }
-
-    setSelectedFile(file);
-    const objectUrl = URL.createObjectURL(file);
-    setPreviewUrl(objectUrl);
-
-    // Allow selecting the same file again later
+    resetAttachmentState();
+    const preview = URL.createObjectURL(file);
+    setImagePreviewUrl(preview);
+    setSelectedAttachment({ kind: "image", file });
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
     event.target.value = "";
   };
 
-  const handleRemoveFile = () => {
-    setSelectedFile(null);
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-      setPreviewUrl(null);
-    }
+  const handleCsvFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    resetAttachmentState();
+    setSelectedAttachment({ kind: "csv_file", file });
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
+    event.target.value = "";
   };
 
-  const triggerFileDialog = () => {
-    if (!isLoading) {
-      fileInputRef.current?.click();
+  const handleAttachCsvUrl = () => {
+    const trimmed = csvUrlInput.trim();
+    if (!trimmed) return;
+
+    resetAttachmentState();
+    setSelectedAttachment({ kind: "csv_url", url: trimmed });
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
+  };
+
+  const handleRemoveAttachment = () => {
+    resetAttachmentState();
+    setCsvUrlInput("");
+  };
+
+  const triggerImageDialog = () => {
+    if (isLoading) return;
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
+    imageInputRef.current?.click();
+  };
+
+  const triggerCsvFileDialog = () => {
+    if (isLoading) return;
+    setIsCsvUrlMode(false);
+    setCsvUrlInput("");
+    csvFileInputRef.current?.click();
+  };
+
+  const toggleCsvUrlInput = () => {
+    if (isLoading) return;
+    if (isCsvUrlMode) {
+      setIsCsvUrlMode(false);
+      setCsvUrlInput("");
+      return;
+    }
+    resetAttachmentState();
+    setIsCsvUrlMode(true);
+    setTimeout(() => csvUrlInputRef.current?.focus(), 0);
+  };
+
+  const handleCsvUrlKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (csvUrlInput.trim()) {
+        handleAttachCsvUrl();
+      }
     }
   };
 
   const isSubmitDisabled = !internalInputValue.trim() || isLoading;
+  const canAttachCsvUrl = Boolean(csvUrlInput.trim());
 
   return (
     <div className="p-3">
@@ -101,19 +175,59 @@ export const InputForm: React.FC<InputFormProps> = ({
             <input
               type="file"
               accept="image/png,image/jpeg"
-              ref={fileInputRef}
+              ref={imageInputRef}
               className="hidden"
-              onChange={handleFileChange}
+              onChange={handleImageChange}
+            />
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              ref={csvFileInputRef}
+              className="hidden"
+              onChange={handleCsvFileChange}
             />
             <Button
               type="button"
               variant="ghost"
               size="icon"
-              className="text-muted-foreground hover:text-foreground hover:bg-blue-500/10 p-2 cursor-pointer rounded-full transition-all duration-200"
-              onClick={triggerFileDialog}
+              className={`p-2 cursor-pointer rounded-full transition-all duration-200 ${
+                selectedAttachment?.kind === "image"
+                  ? "text-blue-500 hover:text-blue-400 hover:bg-blue-500/10"
+                  : "text-muted-foreground hover:text-foreground hover:bg-blue-500/10"
+              }`}
+              onClick={triggerImageDialog}
               disabled={isLoading}
             >
               <ImageIcon className="h-5 w-5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={`p-2 cursor-pointer rounded-full transition-all duration-200 ${
+                selectedAttachment?.kind === "csv_file"
+                  ? "text-blue-500 hover:text-blue-400 hover:bg-blue-500/10"
+                  : "text-muted-foreground hover:text-foreground hover:bg-blue-500/10"
+              }`}
+              onClick={triggerCsvFileDialog}
+              disabled={isLoading}
+            >
+              <FileSpreadsheet className="h-5 w-5" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-pressed={isCsvUrlMode || selectedAttachment?.kind === "csv_url"}
+              className={`p-2 cursor-pointer rounded-full transition-all duration-200 ${
+                isCsvUrlMode || selectedAttachment?.kind === "csv_url"
+                  ? "text-blue-500 hover:text-blue-400 hover:bg-blue-500/10"
+                  : "text-muted-foreground hover:text-foreground hover:bg-blue-500/10"
+              }`}
+              onClick={toggleCsvUrlInput}
+              disabled={isLoading}
+            >
+              <Link2 className="h-5 w-5" />
             </Button>
             {isLoading ? (
               <Button
@@ -140,25 +254,103 @@ export const InputForm: React.FC<InputFormProps> = ({
             )}
           </div>
         </div>
-        {previewUrl && selectedFile && (
+        {isCsvUrlMode && (
+          <div className="flex items-center gap-2 rounded-2xl border border-border bg-muted/60 px-3 py-2">
+            <Input
+              ref={csvUrlInputRef}
+              value={csvUrlInput}
+              onChange={(event) => setCsvUrlInput(event.target.value)}
+              onKeyDown={handleCsvUrlKeyDown}
+              placeholder="https://example.com/data.csv"
+              className="flex-1 text-sm"
+              disabled={isLoading}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={handleAttachCsvUrl}
+              disabled={!canAttachCsvUrl || isLoading}
+            >
+              Attach
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={toggleCsvUrlInput}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
+
+        {selectedAttachment?.kind === "image" && imagePreviewUrl && (
           <div className="flex items-center gap-3 rounded-2xl border border-border bg-muted/60 px-3 py-2">
             <div className="h-12 w-12 overflow-hidden rounded-xl border border-border bg-background">
               <img
-                src={previewUrl}
-                alt={selectedFile.name}
+                src={imagePreviewUrl}
+                alt={selectedAttachment.file.name}
                 className="h-full w-full object-cover"
               />
             </div>
             <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium truncate">{selectedFile.name}</p>
-              <p className="text-xs text-muted-foreground">{(selectedFile.size / 1024).toFixed(1)} KB</p>
+              <p className="text-sm font-medium truncate">{selectedAttachment.file.name}</p>
+              <p className="text-xs text-muted-foreground">
+                {(selectedAttachment.file.size / 1024).toFixed(1)} KB
+              </p>
             </div>
             <Button
               type="button"
               variant="ghost"
               size="icon"
               className="text-muted-foreground hover:text-foreground"
-              onClick={handleRemoveFile}
+              onClick={handleRemoveAttachment}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
+
+        {selectedAttachment?.kind === "csv_file" && (
+          <div className="flex items-center gap-3 rounded-2xl border border-border bg-muted/60 px-3 py-2">
+            <div className="h-12 w-12 flex items-center justify-center rounded-xl border border-border bg-background">
+              <FileSpreadsheet className="h-5 w-5 text-blue-500" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-medium truncate">{selectedAttachment.file.name}</p>
+              <p className="text-xs text-muted-foreground">
+                {(selectedAttachment.file.size / 1024).toFixed(1)} KB
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={handleRemoveAttachment}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+        )}
+
+        {selectedAttachment?.kind === "csv_url" && (
+          <div className="flex items-center gap-3 rounded-2xl border border-border bg-muted/60 px-3 py-2">
+            <div className="h-10 w-10 flex items-center justify-center rounded-lg border border-border bg-background">
+              <Link2 className="h-4 w-4 text-blue-500" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-medium truncate">{selectedAttachment.url}</p>
+              <p className="text-xs text-muted-foreground">Attached from URL</p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={handleRemoveAttachment}
             >
               <X className="h-4 w-4" />
             </Button>

@@ -14,7 +14,14 @@ from online.application.database import get_collection
 from .schemas import ChatMessageRole
 
 _chat_collection: Optional[Collection] = None
-_ATTACHMENT_KEYS = {"type", "object_key", "file_name", "content_type", "size"}
+_ATTACHMENT_KEYS = {
+    "type",
+    "object_key",
+    "file_name",
+    "content_type",
+    "size",
+    "source_url",
+}
 
 
 def _get_chat_collection() -> Collection:

@@ -14,6 +14,7 @@ class ChatMessageRole(str, Enum):
 
 class ChatAttachmentType(str, Enum):
     IMAGE = "image"
+    CSV = "csv"
 
 
 class ChatAttachment(BaseModel):
@@ -32,6 +33,10 @@ class ChatAttachment(BaseModel):
     url: Optional[str] = Field(
         default=None,
         description="Signed or proxied URL to download or preview the attachment",
+    )
+    source_url: Optional[str] = Field(
+        default=None,
+        description="Original source URL when the attachment was fetched from a remote location",
     )
 
 

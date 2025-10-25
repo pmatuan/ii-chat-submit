@@ -1,4 +1,4 @@
-import { Monitor, Moon, Sun } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import React from 'react';
@@ -8,39 +8,28 @@ export const ThemeToggle: React.FC = () => {
     const { theme, setTheme } = useTheme();
 
     const toggleTheme = () => {
-        if (theme === 'light') {
-            setTheme('dark');
-        } else if (theme === 'dark') {
-            setTheme('system');
-        } else {
+        if (theme === 'dark') {
             setTheme('light');
+            return;
         }
+
+        setTheme('dark');
     };
 
     const getIcon = () => {
-        switch (theme) {
-            case 'light':
-                return <Sun size={16} />;
-            case 'dark':
-                return <Moon size={16} />;
-            case 'system':
-                return <Monitor size={16} />;
-            default:
-                return <Sun size={16} />;
+        if (theme === 'dark') {
+            return <Moon size={16} />;
         }
+
+        return <Sun size={16} />;
     };
 
     const getTooltip = () => {
-        switch (theme) {
-            case 'light':
-                return 'Switch to dark mode';
-            case 'dark':
-                return 'Switch to system mode';
-            case 'system':
-                return 'Switch to light mode';
-            default:
-                return 'Toggle theme';
+        if (theme === 'dark') {
+            return 'Switch to light mode';
         }
+
+        return 'Switch to dark mode';
     };
 
     return (

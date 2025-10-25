@@ -1,8 +1,8 @@
 import { Button } from "@/components/ui/button";
 import { type ChatHistorySession } from "@/lib/api";
 import { formatLocalTimestamp } from "@/lib/datetime";
-import { cn } from "@/lib/utils";
-import { Clock, MessageSquare } from "lucide-react";
+import { cn, stripMarkdown } from "@/lib/utils";
+import { Clock, SquarePen } from "lucide-react";
 import { useMemo } from "react";
 
 interface ChatHistorySidebarProps {
@@ -54,7 +54,7 @@ export const ChatHistorySidebar = ({
             (message) => message.sender === "user"
           );
           const latestMessage = session.messages[session.messages.length - 1];
-          const title = firstUserMessage?.content ?? "Untitled conversation";
+          const title = stripMarkdown(firstUserMessage?.content) || "Untitled conversation";
 
           return (
             <li key={session.id}>
@@ -77,7 +77,7 @@ export const ChatHistorySidebar = ({
                 </div>
                 {latestMessage && (
                   <div className="mt-1 text-xs text-muted-foreground truncate">
-                    {latestMessage.content}
+                    {stripMarkdown(latestMessage.content)}
                   </div>
                 )}
               </button>
@@ -92,7 +92,7 @@ export const ChatHistorySidebar = ({
     <aside className="hidden sm:flex sm:flex-col w-72 border-r border-border bg-muted/10">
       <div className="px-4 py-4 border-b border-border/60 flex items-center justify-between">
         <Button size="sm" variant="outline" onClick={onNewChat}>
-          <MessageSquare className="h-4 w-4 text-muted-foreground" />
+          <SquarePen className="h-4 w-4 text-muted-foreground" />
           New chat
         </Button>
       </div>

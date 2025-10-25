@@ -134,6 +134,23 @@ def get_object_stream(object_key: str) -> Tuple[BinaryIO, dict[str, str]]:
     return body, headers
 
 
+def download_object_bytes(object_key: str) -> bytes:
+    client = _get_client()
+    try:
+        response = client.get_object(
+            Bucket=settings.MINIO_BUCKET_NAME, Key=object_key
+        )
+    except (ClientError, BotoCoreError) as exc:
+        logger.exception("Failed to download object %s from MinIO", object_key)
+        raise RuntimeError("Unable to download attachment from storage.") from exc
+
+    body = response["Body"]
+    try:
+        return body.read()
+    finally:
+        body.close()
+
+
 def generate_presigned_get_url(
     object_key: str,
     expires_in: Optional[int] = None,

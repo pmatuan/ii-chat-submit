@@ -14,9 +14,6 @@ class Settings(BaseSettings):
     )
 
     # --- API Configuration ---
-    GOOGLE_API_KEY: str | None = Field(
-        default=None, description="API key for Google services."
-    )
 
     # --- Auth Configuration ---
     JWT_SECRET_KEY: str = Field(
